@@ -1,16 +1,29 @@
 """Streamlit dashboard for the RE-IQ Smart Maintenance Triage Lens."""
 
+import sys
+from collections import deque
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import streamlit as st
-from pydantic import ValidationError
 from streamlit.delta_generator import DeltaGenerator
 
-from app.schemas import MaintenanceRequestAnalysis
-from app.services.triage_analyzer import (
-    MaintenanceAnalysisError,
-    analyze_maintenance_request,
+from app.config import Settings, get_settings
+from app.exceptions import (
+    ConfigurationError,
+    InvalidRequestError,
+    LLMRefusalError,
+    LLMServiceError,
 )
+from app.prompts.triage_prompts import PROMPT_VERSION
+from app.schemas import MaintenanceRequestAnalysis
+from app.services.triage_analyzer import analyze_maintenance_request
 
 PAGE_TITLE = "RE-IQ | Smart Maintenance Triage Lens (Day 01)"
+LOG_FILE = PROJECT_ROOT / "logs" / "reiq.log"
 
 SCENARIOS = (
     (
@@ -103,6 +116,33 @@ def _render_analysis(analysis: MaintenanceRequestAnalysis, run_id: int) -> None:
             st.code(analysis.model_dump_json(indent=2), language="json")
 
 
+def _render_system_status() -> None:
+    with st.expander("System & Telemetry Status"):
+        try:
+            settings: Settings = get_settings()
+        except ConfigurationError:
+            st.warning(
+                "Configuration is incomplete. Set OPENAI_API_KEY and verify "
+                "the environment settings to enable analysis."
+            )
+        else:
+            st.text(f"OPENAI_MODEL: {settings.openai_model}")
+            st.text(f"PROMPT_VERSION: {PROMPT_VERSION}")
+            st.text(f"MAX_RETRIES: {settings.max_retries}")
+
+        try:
+            with LOG_FILE.open(encoding="utf-8", errors="replace") as log_file:
+                recent_lines = list(deque(log_file, maxlen=5))
+        except OSError:
+            st.warning("The operational log is currently unavailable.")
+        else:
+            st.caption("Last 5 lines of logs/reiq.log")
+            if recent_lines:
+                st.code("".join(recent_lines), language="text")
+            else:
+                st.caption("No operational log entries yet.")
+
+
 st.set_page_config(page_title=PAGE_TITLE, layout="wide")
 
 for state_key, initial_value in (
@@ -133,6 +173,7 @@ with st.sidebar:
             args=(scenario_text,),
             use_container_width=True,
         )
+    _render_system_status()
 
 st.subheader("Incoming Maintenance Request")
 st.text_area(
@@ -159,14 +200,26 @@ if st.button(
     else:
         try:
             analysis = analyze_maintenance_request(raw_text)
-        except ValidationError:
+        except InvalidRequestError:
             st.session_state["analysis_error"] = (
-                "The request must contain 1-4000 non-whitespace characters."
+                "Please enter a valid maintenance request containing "
+                "1-4000 non-whitespace characters."
             )
-        except MaintenanceAnalysisError as exc:
-            st.session_state["analysis_error"] = str(exc)
-        except ValueError as exc:
-            st.session_state["analysis_error"] = str(exc)
+        except ConfigurationError:
+            st.session_state["analysis_error"] = (
+                "Analysis is not configured. Check OPENAI_API_KEY and the "
+                "environment settings, then try again."
+            )
+        except LLMRefusalError:
+            st.session_state["analysis_error"] = (
+                "The request could not be analyzed. Review the maintenance "
+                "details and try again."
+            )
+        except LLMServiceError:
+            st.session_state["analysis_error"] = (
+                "The analysis service is temporarily unavailable. Please try "
+                "again later."
+            )
         else:
             st.session_state["analysis"] = analysis
             st.session_state["analyzed_text"] = raw_text

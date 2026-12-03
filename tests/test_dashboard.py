@@ -1,8 +1,15 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
+from app.exceptions import (
+    ConfigurationError,
+    InvalidRequestError,
+    LLMRefusalError,
+    LLMServiceError,
+)
 from app.schemas import MaintenanceRequestAnalysis
 
 DASHBOARD_PATH = Path(__file__).parents[1] / "frontend" / "dashboard.py"
@@ -110,3 +117,64 @@ def test_incomplete_analysis_shows_clarification_and_checklist() -> None:
     assert "Clarification Required Before Dispatch" in app.warning[0].value
     assert len(app.checkbox) == 1
     assert "Validated JSON Payload" in app.expander[0].label
+
+
+def test_system_status_expander_displays_runtime_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-key")
+    monkeypatch.setenv("OPENAI_MODEL", "test-triage-model")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "7")
+    monkeypatch.setenv("LOG_LEVEL", "CRITICAL")
+    with patch("app.config.setup_logging"):
+        app = _run_dashboard()
+
+    assert any(
+        expander.label == "System & Telemetry Status"
+        for expander in app.sidebar.expander
+    )
+    assert [item.value for item in app.sidebar.text] == [
+        "OPENAI_MODEL: test-triage-model",
+        "PROMPT_VERSION: v1.1.0",
+        "MAX_RETRIES: 7",
+    ]
+
+
+def test_analysis_domain_errors_show_specific_friendly_messages() -> None:
+    cases = (
+        (
+            InvalidRequestError("private validation detail"),
+            "Please enter a valid maintenance request",
+        ),
+        (
+            ConfigurationError("private configuration detail"),
+            "Analysis is not configured",
+        ),
+        (
+            LLMRefusalError("private refusal detail"),
+            "The request could not be analyzed",
+        ),
+        (
+            LLMServiceError("private provider detail"),
+            "The analysis service is temporarily unavailable",
+        ),
+    )
+
+    for error, expected_message in cases:
+        with patch(
+            "app.services.triage_analyzer.analyze_maintenance_request",
+            side_effect=error,
+        ):
+            app = _run_dashboard()
+            app.text_area[0].set_value("The AC is out.")
+            next(
+                button
+                for button in app.button
+                if button.label == "Analyze Maintenance Request"
+            ).click().run()
+
+        assert any(
+            expected_message in item.value
+            for item in app.error
+        )
+        assert all(str(error) not in item.value for item in app.error)
